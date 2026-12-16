@@ -1,0 +1,236 @@
+Este script tem como objetivo a coleta de texto e metadados de comentários de páginas públicas do Reddit, pensado originalmente para execução no console de desenvolvidor do navegador Mozilla Firefox. O script foi aplicado originalmente no dia 30/11/2026, gerando como resultado um arquivo .CSV separado por ponto e vírgula, já com dados de usuário anonimizados.
+
+(async function runRedditScraperEstrategiaA() {
+  console.log("%c[Reddit Scraper Humanizado] Iniciando rotina...", "color: #ff4500; font-weight: bold; font-size: 14px;");
+
+  // --- CONFIGURAÇÃO DE TEMPOS HUMANIZADOS (JITTER / VARIAÇÃO DINÂMICA) ---
+  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  const humanDelay = (minMs, maxMs) => sleep(Math.floor(Math.random() * (maxMs - minMs + 1)) + minMs);
+
+  const MAX_EXPANSION_PASSES = 120;
+
+  // --- 1. EXPANSÃO AUTOMÁTICA DOS COMENTÁRIOS COM COMPORTAMENTO HUMANO ---
+  console.log("%c[Fase 1] Expandindo nós e navegando pela árvore com intervalos variáveis...", "color: #3b82f6;");
+
+  let lastCommentCount = 0;
+  let stabilityStreak = 0;
+
+  for (let pass = 0; pass < MAX_EXPANSION_PASSES; pass++) {
+    // Localiza botões de expansão nativos da interface do Reddit (shreddit)
+    const buttons = Array.from(document.querySelectorAll(
+      'shreddit-comment-tree button, button[aria-label*="replies"], button[aria-label*="respostas"], faceplate-partial[src*="more-comments"] button'
+    ));
+
+    let clickedAny = false;
+    for (const btn of buttons) {
+      const text = (btn.innerText || btn.getAttribute('aria-label') || '').toLowerCase();
+      if (text.includes('mais') || text.includes('more') || text.includes('respostas') || text.includes('replies') || text.includes('ver')) {
+        btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        btn.click();
+        clickedAny = true;
+        // Pausa humanizada entre cliques de expansão (800ms a 1400ms)
+        await humanDelay(850, 1450);
+      }
+    }
+
+    // Rolagem progressiva simulando scroll humano
+    const currentScroll = window.scrollY;
+    const targetScroll = document.body.scrollHeight;
+    const scrollStep = (targetScroll - currentScroll) / 3;
+    
+    window.scrollBy({ top: scrollStep, behavior: 'smooth' });
+    await humanDelay(400, 700);
+    window.scrollTo({ top: targetScroll, behavior: 'smooth' });
+    // Pausa após rolagem para carregar novos elementos (1200ms a 1800ms)
+    await humanDelay(1200, 1800);
+
+    const currentCount = document.querySelectorAll('shreddit-comment').length;
+    if (currentCount === lastCommentCount && !clickedAny) {
+      stabilityStreak++;
+      if (stabilityStreak >= 3) {
+        console.log(`[Fase 1] Árvore estabilizada: ${currentCount} nós de comentário renderizados no DOM.`);
+        break;
+      }
+    } else {
+      stabilityStreak = 0;
+      lastCommentCount = currentCount;
+    }
+  }
+
+  // --- 2. IDENTIFICAÇÃO DO SUBREDDIT E METADADOS DO POST ---
+  const pathParts = window.location.pathname.split('/');
+  const subIndex = pathParts.indexOf('r');
+  const subredditName = subIndex !== -1 ? (pathParts[subIndex + 1] || 'reddit').toLowerCase() : 'reddit';
+  const postShortcode = pathParts[pathParts.indexOf('comments') + 1] || 'post';
+
+  let subPrefix = 'RED';
+  if (subredditName === 'brasilivre') subPrefix = 'RBL';
+  else if (subredditName === 'brasil') subPrefix = 'RBR';
+  else subPrefix = subredditName.substring(0, 3).toUpperCase();
+
+  const postEl = document.querySelector('shreddit-post') || document.querySelector('[data-test-id="post-content"]');
+  const postTitle = (document.querySelector('h1[slot="title"]') || document.querySelector('h1') || { innerText: '' }).innerText.trim();
+  
+  const postMeta = {
+    id: postEl ? (postEl.getAttribute('id') || postEl.getAttribute('thingid') || `t3_${postShortcode}`) : `t3_${postShortcode}`,
+    subreddit: `r/${subredditName}`,
+    title: postTitle,
+    rawAuthor: postEl ? (postEl.getAttribute('author') || 'desconhecido') : 'desconhecido',
+    score: postEl ? (postEl.getAttribute('score') || '0') : '0',
+    commentCountDeclared: postEl ? parseInt(postEl.getAttribute('comment-count') || '0', 10) : 0,
+    timestampUTC: postEl?.querySelector('time')?.getAttribute('datetime') || '',
+    scrapedAt: new Date().toISOString()
+  };
+
+  // --- 3. MAPEAMENTO DE ANONIMIZAÇÃO E FILTRAGEM ---
+  console.log("%c[Fase 2] Anonimizando autores e limpando ruído institucional...", "color: #3b82f6;");
+
+  const commentNodes = Array.from(document.querySelectorAll('shreddit-comment'));
+  const userMap = new Map();
+  let userCounter = 1;
+
+  function getAnonId(username) {
+    if (!username || username === '[deletado]' || username === '[deleted]') return '[DELETADO]';
+    if (!userMap.has(username)) {
+      const formattedNumber = String(userCounter).padStart(3, '0');
+      userMap.set(username, `${subPrefix}_${formattedNumber}`);
+      userCounter++;
+    }
+    return userMap.get(username);
+  }
+
+  const postAnonAuthor = getAnonId(postMeta.rawAuthor);
+
+  const commentToRealAuthor = new Map();
+  commentToRealAuthor.set(postMeta.id, postMeta.rawAuthor);
+
+  commentNodes.forEach(node => {
+    const id = node.getAttribute('thingid');
+    const author = node.getAttribute('author') || '[deletado]';
+    if (id) commentToRealAuthor.set(id, author);
+  });
+
+  let excludedModCount = 0;
+  const processedData = [];
+
+  commentNodes.forEach(node => {
+    const rawAuthor = node.getAttribute('author') || '[deletado]';
+    const isModerator = node.hasAttribute('moderator') ||
+                        !!node.querySelector('[aria-label*="Moderator"], [aria-label*="Moderador"]') ||
+                        rawAuthor.toLowerCase() === 'automoderator';
+
+    // Descarta ruído institucional automático
+    if (isModerator) {
+      excludedModCount++;
+      return;
+    }
+
+    const id = node.getAttribute('thingid') || '';
+    const parentId = node.getAttribute('parentid') || postMeta.id;
+    const depth = parseInt(node.getAttribute('depth') || '0', 10);
+    const score = parseInt(node.getAttribute('score') || '0', 10);
+    const isOP = node.getAttribute('author-is-post-author') === 'true' || rawAuthor === postMeta.rawAuthor;
+
+    const timeEl = node.querySelector('time');
+    const timestampUTC = timeEl ? timeEl.getAttribute('datetime') || timeEl.getAttribute('title') || '' : '';
+
+    const textContainer = node.querySelector('[slot="comment"]') || node.querySelector('.md');
+    let rawText = textContainer ? textContainer.innerText.trim() : '';
+
+    const anonAuthor = getAnonId(rawAuthor);
+    const parentRealAuthor = commentToRealAuthor.get(parentId) || (depth === 0 ? postMeta.rawAuthor : '[desconhecido]');
+    const parentAnonAuthor = getAnonId(parentRealAuthor);
+
+    // Substitui menções a usuários reais pelo padrão anonimizado
+    const rawMentions = Array.from(new Set((rawText.match(/(?:u\/|@)([a-zA-Z0-9_\-]+)/g) || []).map(m => m.replace(/^[u\/@]+/, ''))));
+    const anonMentions = rawMentions.map(user => getAnonId(user));
+
+    const isRoot = (depth === 0 || parentId.startsWith('t3_'));
+
+    processedData.push({
+      subreddit: postMeta.subreddit,
+      post_id: postMeta.id,
+      post_titulo: postMeta.title,
+      post_autor_anon: postAnonAuthor,
+      post_score: postMeta.score,
+      comentario_id: id,
+      comentario_pai_id: parentId,
+      depth: depth,
+      e_comentario_raiz: isRoot ? 'Sim' : 'Não',
+      id_anonimizado: anonAuthor,
+      pai_autor_anonimizado: parentAnonAuthor,
+      e_autor_do_post_op: isOP ? 'Sim' : 'Não',
+      data_hora_utc: timestampUTC,
+      upvotes: score,
+      mencoes_anonimizadas: anonMentions.join('; '),
+      categoria_analitica: '', // Coluna reservada para preenchimento manual no Google Sheets
+      texto_comentario: rawText
+    });
+  });
+
+  // --- 4. GERAÇÃO DE CSV OTIMIZADO PARA GOOGLE SHEETS (DELIMITADOR ';' E UTF-8 COM BOM) ---
+  console.log("%c[Fase 3] Exportando dados estruturados...", "color: #3b82f6;");
+
+  const headers = [
+    "Subreddit", "Post_ID", "Post_Titulo", "Post_Autor_Anon", "Post_Score",
+    "Comentario_ID", "Comentario_Pai_ID", "Depth", "E_Comentario_Raiz",
+    "ID_Anonimizado", "Pai_Autor_Anon", "E_OP", "Data_Hora_UTC",
+    "Upvotes", "Mencoes_Anon", "Categoria_Analitica", "Texto_Comentario"
+  ];
+
+  const escapeCSV = (val) => {
+    if (val === null || val === undefined) return '""';
+    const str = String(val).replace(/"/g, '""');
+    return `"${str}"`;
+  };
+
+  const csvRows = [headers.join(";")];
+  processedData.forEach(d => {
+    const row = [
+      escapeCSV(d.subreddit),
+      escapeCSV(d.post_id),
+      escapeCSV(d.post_titulo),
+      escapeCSV(d.post_autor_anon),
+      escapeCSV(d.post_score),
+      escapeCSV(d.comentario_id),
+      escapeCSV(d.comentario_pai_id),
+      escapeCSV(d.depth),
+      escapeCSV(d.e_comentario_raiz),
+      escapeCSV(d.id_anonimizado),
+      escapeCSV(d.pai_autor_anonimizado),
+      escapeCSV(d.e_autor_do_post_op),
+      escapeCSV(d.data_hora_utc),
+      escapeCSV(d.upvotes),
+      escapeCSV(d.mencoes_anonimizadas),
+      escapeCSV(d.categoria_analitica),
+      escapeCSV(d.texto_comentario)
+    ];
+    csvRows.push(row.join(";"));
+  });
+
+  const bom = "\uFEFF";
+  const blob = new Blob([bom + csvRows.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+
+  const dateStr = new Date().toISOString().split('T')[0];
+  const fileName = `reddit_${subPrefix}_${postShortcode}_${dateStr}.csv`;
+
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(link.href);
+
+  // --- 5. RESUMO DE CONSOLE ---
+  console.log("%c=======================================================", "color: #10b981; font-weight: bold;");
+  console.log(`%c[Concluído] Arquivo salvo: ${fileName}`, "color: #10b981; font-weight: bold;");
+  console.log(`Subreddit identificado:            ${postMeta.subreddit}`);
+  console.log(`Total de nós encontrados:          ${commentNodes.length}`);
+  console.log(`Ruído removido (Moderadores/Bots): ${excludedModCount}`);
+  console.log(`Comentários válidos capturados:    ${processedData.length}`);
+  console.log(`  ├─ Raiz / 1º Nível (Depth 0):    ${processedData.filter(d => d.e_comentario_raiz === 'Sim').length}`);
+  console.log(`  └─ Réplicas (Depth > 0):         ${processedData.filter(d => d.e_comentario_raiz === 'Não').length}`);
+  console.log(`Atores únicos mapeados:            ${userMap.size}`);
+  console.log("%c=======================================================", "color: #10b981; font-weight: bold;");
+})();
